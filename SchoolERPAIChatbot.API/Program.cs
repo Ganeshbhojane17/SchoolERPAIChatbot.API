@@ -3,10 +3,12 @@ using Npgsql;
 using OpenAI.Embeddings;
 using OpenAI.Responses;
 using Qdrant.Client;
+using SchoolERPAIChatbot.API.Agents;
 using SchoolERPAIChatbot.API.Services;
 using SchoolERPAIChatbot.API.Services.Documents;
 using SchoolERPAIChatbot.API.Services.Interfaces;
 using SchoolERPAIChatbot.API.Services.Prompts;
+using SchoolERPAIChatbot.API.Tools;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -67,8 +69,10 @@ builder.Services.AddScoped<IDocumentProcessingService, DocumentProcessingService
 builder.Services.AddScoped<ITextChunkingService, TextChunkingService>();
 builder.Services.AddScoped<IPostgreSqlVectorStoreService, PostgreSqlVectorStoreService>();
 builder.Services.AddScoped<IRagChatService, RagChatService>();
+builder.Services.AddScoped<AttendanceTools>();
+builder.Services.AddScoped<SchoolErpAgent>();
 
-var app = builder.Build();
+var app = builder.Build();                              
 
 if (app.Environment.IsDevelopment())
 {

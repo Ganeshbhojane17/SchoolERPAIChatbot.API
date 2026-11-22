@@ -1,5 +1,7 @@
 ﻿using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using SchoolERPAIChatbot.API.Agents;
+using SchoolERPAIChatbot.API.Models.Agents;
 using SchoolERPAIChatbot.API.Models.Rag;
 using SchoolERPAIChatbot.API.Models.Requests;
 using SchoolERPAIChatbot.API.Models.Responses;
@@ -21,11 +23,13 @@ namespace SchoolERPAIChatbot.API.Controllers
         private readonly ITextChunkingService _textChunkingService;
         private readonly IPostgreSqlVectorStoreService _postgreSqlVectorStoreService;
         private readonly IRagChatService _ragChatService;
+        private readonly SchoolErpAgent _schoolErpAgent;
 
         public AIController(IAIService aiService, ILogger<AIController> logger, 
             IEmbeddingService embeddingService, IVectorStoreService vectorStoreService, 
             IDocumentProcessingService documentProcessingService, ITextChunkingService textChunkingService, 
-            IPostgreSqlVectorStoreService postgreSqlVectorStoreService, IRagChatService ragChatService)
+            IPostgreSqlVectorStoreService postgreSqlVectorStoreService, IRagChatService ragChatService,
+            SchoolErpAgent schoolErpAgent)
         {
             _aiService = aiService;
             _logger = logger;
@@ -35,6 +39,7 @@ namespace SchoolERPAIChatbot.API.Controllers
             _textChunkingService = textChunkingService;
             _postgreSqlVectorStoreService = postgreSqlVectorStoreService;
             _ragChatService = ragChatService;
+            _schoolErpAgent = schoolErpAgent;
         }
 
         [HttpPost("chat")]
@@ -541,8 +546,29 @@ namespace SchoolERPAIChatbot.API.Controllers
             {
                 return BadRequest("Question can not be empty");
             }
+
             var response = await _ragChatService.AskQuestionAsync(request, cancellationToken);
             return Ok(response);
         }
+
+
+        [HttpPost("agent/ask")]
+        public async Task<IActionResult> AskAgent([FromBody] AgentChatRequest request,
+            CancellationToken cancellationToken)
+        {
+            if (string.IsNullOrWhiteSpace(request.Question))
+            {
+                return BadRequest("Question cannot be empty.");
+            }
+
+            string answer = await _schoolErpAgent.AskAsync(request.Question, cancellationToken);
+
+            return Ok(new
+            {
+                Question = request.Question,
+                Answer = answer
+            });
+        }
+
     }
 }
