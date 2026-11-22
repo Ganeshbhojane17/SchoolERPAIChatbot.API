@@ -1,8 +1,10 @@
 
+using Npgsql;
 using OpenAI.Embeddings;
 using OpenAI.Responses;
 using Qdrant.Client;
 using SchoolERPAIChatbot.API.Services;
+using SchoolERPAIChatbot.API.Services.Documents;
 using SchoolERPAIChatbot.API.Services.Interfaces;
 using SchoolERPAIChatbot.API.Services.Prompts;
 
@@ -44,7 +46,27 @@ int qdrantPort = builder.Configuration.GetValue<int>( "Qdrant:GrpcPort");
 builder.Services.AddSingleton(
     new QdrantClient(qdrantHost, qdrantPort));
 
+//pgvector
+var connectionString =builder.Configuration.GetConnectionString("PostgreSql")
+    ?? throw new InvalidOperationException("PostgreSql connection string is missing.");
+
+builder.Services.AddSingleton<NpgsqlDataSource>(_ =>
+{
+    var dataSourceBuilder = new NpgsqlDataSourceBuilder(connectionString);
+    dataSourceBuilder.UseVector();
+    return dataSourceBuilder.Build();
+});
+
 builder.Services.AddScoped<IVectorStoreService, QdrantVectorStoreService>();
+
+builder.Services.AddScoped<PdfDocumentExtractor>();
+
+builder.Services.AddScoped<WordDocumentExtractor>();
+
+builder.Services.AddScoped<IDocumentProcessingService, DocumentProcessingService>();
+builder.Services.AddScoped<ITextChunkingService, TextChunkingService>();
+builder.Services.AddScoped<IPostgreSqlVectorStoreService, PostgreSqlVectorStoreService>();
+builder.Services.AddScoped<IRagChatService, RagChatService>();
 
 var app = builder.Build();
 

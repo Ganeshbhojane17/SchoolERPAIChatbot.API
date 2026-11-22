@@ -1,7 +1,10 @@
 ﻿using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using SchoolERPAIChatbot.API.Models.Rag;
 using SchoolERPAIChatbot.API.Models.Requests;
 using SchoolERPAIChatbot.API.Models.Responses;
+using SchoolERPAIChatbot.API.Models.Vectors;
+using SchoolERPAIChatbot.API.Services.Documents;
 using SchoolERPAIChatbot.API.Services.Interfaces;
 
 namespace SchoolERPAIChatbot.API.Controllers
@@ -14,14 +17,24 @@ namespace SchoolERPAIChatbot.API.Controllers
         private readonly ILogger<AIController> _logger;
         private readonly IEmbeddingService _embeddingService;
         private readonly IVectorStoreService _vectorStoreService;
+        private readonly IDocumentProcessingService _documentProcessingService;
+        private readonly ITextChunkingService _textChunkingService;
+        private readonly IPostgreSqlVectorStoreService _postgreSqlVectorStoreService;
+        private readonly IRagChatService _ragChatService;
 
         public AIController(IAIService aiService, ILogger<AIController> logger, 
-            IEmbeddingService embeddingService, IVectorStoreService vectorStoreService)
+            IEmbeddingService embeddingService, IVectorStoreService vectorStoreService, 
+            IDocumentProcessingService documentProcessingService, ITextChunkingService textChunkingService, 
+            IPostgreSqlVectorStoreService postgreSqlVectorStoreService, IRagChatService ragChatService)
         {
             _aiService = aiService;
             _logger = logger;
             _embeddingService = embeddingService;
             _vectorStoreService = vectorStoreService;
+            _documentProcessingService = documentProcessingService;
+            _textChunkingService = textChunkingService;
+            _postgreSqlVectorStoreService = postgreSqlVectorStoreService;
+            _ragChatService = ragChatService;
         }
 
         [HttpPost("chat")]
@@ -158,20 +171,378 @@ namespace SchoolERPAIChatbot.API.Controllers
 
         [HttpPost("vector/search")]
         public async Task<IActionResult> SearchVector([FromBody] VectorSearchRequest request,
-            CancellationToken cancellationToken)
+             CancellationToken cancellationToken)
         {
+            if (string.IsNullOrWhiteSpace(request.Query))
+                return BadRequest("Search query is required.");
+
+            int topK = request.TopK <= 0 ? 5 : request.TopK;
+
             float[] queryVector = await _embeddingService.GenerateEmbeddingAsync(
                     request.Query, cancellationToken);
 
-            List<string> results = await _vectorStoreService.SearchSimilarAsync(
-                    queryVector, request.TopK, cancellationToken);
+            var results = await _vectorStoreService.SearchSimilarWithScoresAsync(
+                    queryVector, topK, cancellationToken);
 
-            return Ok(new VectorSearchResponse
+            results = results.Where(x => x.Score >= 0.40f).ToList();
+
+            return Ok(new
             {
                 Query = request.Query,
                 ResultCount = results.Count,
                 Results = results
             });
+        }
+
+        [HttpPost("documents/extract")]
+        [Consumes("multipart/form-data")]
+        [RequestSizeLimit(10 * 1024 * 1024)]
+        public async Task<IActionResult> ExtractDocument(IFormFile file, CancellationToken cancellationToken)
+        {
+            if (file == null || file.Length == 0)   
+            {
+                return BadRequest("Please upload a valid file.");
+            }
+
+            const long maxFileSize = 10 * 1024 * 1024;
+
+            if (file.Length > maxFileSize)
+            {
+                return BadRequest("Maximum file size is 10 MB.");
+            }
+
+            string extension = Path.GetExtension(file.FileName).ToLowerInvariant();
+
+            if (extension != ".pdf" && extension != ".docx")
+            {
+                return BadRequest("Only PDF and DOCX files are supported.");
+            }
+
+            try
+            {
+                await using var stream = new MemoryStream();
+
+                await file.CopyToAsync(stream, cancellationToken);
+
+                stream.Position = 0;
+
+                var extractedDocument = _documentProcessingService.ExtractDocument(
+                        stream,
+                        Path.GetFileName(file.FileName));
+
+                if (extractedDocument.TotalSegments == 0)
+                {
+                    return BadRequest(
+                        "No readable text was found. " +
+                        "The document may be scanned or empty.");
+                }
+
+                var response = new DocumentExtractionResponse
+                {
+                    FileName = extractedDocument.FileName,
+                    FileType = extractedDocument.FileType,
+                    TotalSegments = extractedDocument.TotalSegments,
+                    TotalCharacters = extractedDocument.Segments
+                        .Sum(x => x.Text.Length),
+                    Segments = extractedDocument.Segments
+                };
+
+                return Ok(response);
+            }
+            catch (OperationCanceledException)
+                when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(
+                    ex,
+                    "Error extracting document.");
+
+                return Problem(
+                    title : "Document extraction failed",
+                    statusCode: StatusCodes.Status500InternalServerError);
+            }
+        }
+
+        [HttpPost("documents/chunk")]
+        [Consumes("multipart/form-data")]
+        [RequestSizeLimit(10 * 1024 * 1024)]
+        public async Task<IActionResult> ChunkDocument(IFormFile file,
+                 [FromServices] IDocumentProcessingService documentProcessingService,
+                 [FromServices] ITextChunkingService textChunkingService)
+        {
+            if (file == null || file.Length == 0)
+                return BadRequest("Please upload a valid document.");
+
+            if (file.Length > 10 * 1024 * 1024)
+                return BadRequest("File size cannot exceed 10 MB.");
+
+            var extension = Path.GetExtension(file.FileName).ToLowerInvariant();
+
+            if (extension != ".pdf" && extension != ".docx")
+                return BadRequest("Only PDF and DOCX files are supported.");
+
+            await using var stream = new MemoryStream();
+
+            await file.CopyToAsync(stream);
+            stream.Position = 0;
+
+            var extractedDocument = documentProcessingService.ExtractDocument(
+                    stream, file.FileName);
+
+            var chunks = textChunkingService.CreateChunks(extractedDocument,
+                maxCharacters: 2000, overlapCharacters: 200);
+
+            return Ok(new
+            {
+                FileName = file.FileName,
+                TotalChunks = chunks.Count,
+                Chunks = chunks
+            });
+        }
+
+        [HttpPost("documents/ingest")]
+        [Consumes("multipart/form-data")]
+        [RequestSizeLimit(10 * 1024 * 1024)]
+        public async Task<IActionResult> IngestDocument(IFormFile file, CancellationToken cancellationToken)
+        {
+            if (file == null || file.Length == 0)
+                return BadRequest("Please upload a valid document.");
+
+            if (file.Length > 10 * 1024 * 1024)
+                return BadRequest("File size cannot exceed 10 MB.");
+
+            var extension =
+                Path.GetExtension(file.FileName).ToLowerInvariant();
+
+            if (extension != ".pdf" && extension != ".docx")
+                return BadRequest("Only PDF and DOCX files are supported.");
+
+            try
+            {
+                await using var stream = new MemoryStream();
+
+                await file.CopyToAsync(stream, cancellationToken);
+                stream.Position = 0;
+
+                var document = _documentProcessingService.ExtractDocument(
+                    stream, Path.GetFileName(file.FileName));
+
+                if (document.TotalSegments == 0)
+                    return BadRequest("No readable text found.");
+
+                //var chunks = _textChunkingService.CreateChunks(
+                //    document,
+                //    maxCharacters: 2000,
+                //    overlapCharacters: 200);
+
+                //if (chunks.Count == 0)
+                //    return BadRequest("No chunks were generated.");
+
+                Guid documentId = Guid.NewGuid();
+
+                int storedCount = 0;
+
+                //foreach (var chunk in chunks)
+                //{
+                //    float[] embedding =
+                //        await _embeddingService.GenerateEmbeddingAsync(
+                //            chunk.Content,
+                //            cancellationToken);
+
+                //    var record = new DocumentVectorRecord
+                //    {
+                //        DocumentId = documentId,
+                //        DocumentName = chunk.DocumentName,
+                //        ChunkNumber = chunk.ChunkNumber,
+                //        PageNumber = chunk.PageNumber,
+                //        Text = chunk.Content,
+                //        Vector = embedding
+                //    };
+
+                //    await _vectorStoreService.StoreDocumentChunkAsync(
+                //        record,
+                //        cancellationToken);
+
+                //    storedCount++;
+                //}
+
+                // Step 1: Create chunks
+                var chunks = _textChunkingService.CreateChunks(document,
+                    maxCharacters: 2000, overlapCharacters: 200);
+
+                // Step 2: Extract text from all chunks
+                var texts = chunks.Select(x => x.Content).ToList();
+
+                // Step 3: Generate embeddings in batches
+                var embeddings = await _embeddingService.GenerateEmbeddingsAsync(texts, cancellationToken);
+
+                // Step 4: Combine chunks with their embeddings
+                var records = chunks.Select((chunk, index) => new DocumentVectorRecord
+                    {
+                        DocumentId = documentId,
+                        DocumentName = chunk.DocumentName,
+                        ChunkNumber = chunk.ChunkNumber,
+                        PageNumber = chunk.PageNumber,
+                        Text = chunk.Content,
+                        Vector = embeddings[index]
+                    })
+                    .ToList();
+
+                // Step 5: Store all records in Qdrant in batches
+                await _vectorStoreService.StoreDocumentChunksAsync(records, cancellationToken);
+
+                storedCount = records.Count;
+                return Ok(new
+                {
+                    Message = "Document ingested successfully.",
+                    DocumentId = documentId,
+                    FileName = document.FileName,
+                    TotalChunks = chunks.Count,
+                    StoredVectors = storedCount
+                });
+            }
+            catch (OperationCanceledException)
+                when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Document ingestion failed.");
+
+                return Problem(
+                    title: "Document ingestion failed",
+                    statusCode: StatusCodes.Status500InternalServerError);
+            }
+        }
+
+        [HttpPost("postgres/vector/search")]
+        public async Task<IActionResult> SearchPostgreSqlVectors([FromBody] VectorSearchRequest request,
+                    CancellationToken cancellationToken)
+        {
+            if (string.IsNullOrWhiteSpace(request.Query))
+            {
+                return BadRequest("Query cannot be empty.");
+            }
+
+            var queryVector = await _embeddingService.GenerateEmbeddingAsync(
+                    request.Query, cancellationToken);
+
+            var results = await _postgreSqlVectorStoreService.SearchSimilarAsync(
+                    queryVector, request.TopK, cancellationToken);
+
+            return Ok(results);
+        }
+
+        [HttpPost("documents/ingest-postgres")]
+        [Consumes("multipart/form-data")]
+        [RequestSizeLimit(10 * 1024 * 1024)]
+        public async Task<IActionResult> IngestPostgresDocument(IFormFile file, CancellationToken cancellationToken)
+        {
+            if (file == null || file.Length == 0)
+                return BadRequest("Please upload a valid document.");
+
+            if (file.Length > 10 * 1024 * 1024)
+                return BadRequest("File size cannot exceed 10 MB.");
+
+            var extension =
+                Path.GetExtension(file.FileName).ToLowerInvariant();
+
+            if (extension != ".pdf" && extension != ".docx")
+                return BadRequest("Only PDF and DOCX files are supported.");
+
+            try
+            {
+                await using var stream = new MemoryStream();
+
+                await file.CopyToAsync(stream, cancellationToken);
+                stream.Position = 0;
+
+                var document = _documentProcessingService.ExtractDocument(
+                    stream, Path.GetFileName(file.FileName));
+
+                if (document.TotalSegments == 0)
+                    return BadRequest("No readable text found.");
+                Guid documentId = Guid.NewGuid();
+
+                int storedCount = 0;
+                // Step 1: Create chunks
+                var chunks = _textChunkingService.CreateChunks(document,
+                    maxCharacters: 2000, overlapCharacters: 200);
+
+                // Step 2: Extract text from all chunks
+                var texts = chunks.Select(x => x.Content).ToList();
+
+                // Step 3: Generate embeddings in batches
+                var embeddings = await _embeddingService.GenerateEmbeddingsAsync(texts, cancellationToken);
+
+                // Step 4: Combine chunks with their embeddings
+                var records = chunks.Select((chunk, index) => new DocumentVectorRecord
+                {
+                    DocumentId = documentId,
+                    DocumentName = chunk.DocumentName,
+                    ChunkNumber = chunk.ChunkNumber,
+                    PageNumber = chunk.PageNumber,
+                    Text = chunk.Content,
+                    Vector = embeddings[index]
+                })
+                    .ToList();
+
+                // Step 5: Store all records in Qdrant in batches
+                await _postgreSqlVectorStoreService.StoreDocumentChunksAsync(records, cancellationToken);
+
+                storedCount = records.Count;
+                return Ok(new
+                {
+                    Message = "Document ingested successfully.",
+                    DocumentId = documentId,
+                    FileName = document.FileName,
+                    TotalChunks = chunks.Count,
+                    StoredVectors = storedCount
+                });
+            }
+            catch (OperationCanceledException)
+                when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Document ingestion failed.");
+
+                return Problem(
+                    title: "Document ingestion failed",
+                    statusCode: StatusCodes.Status500InternalServerError);
+            }
+        }
+
+        [HttpDelete("postgres/documents/{documentId:guid}")]
+        public async Task<IActionResult> DeletePostgreSqlDocument(Guid documentId,
+             CancellationToken cancellationToken)
+        {
+            await _postgreSqlVectorStoreService.DeleteDocumentVectorsAsync(
+                documentId, cancellationToken);
+
+            return Ok(new
+            {
+                Message = "Document vectors deleted successfully.",
+                DocumentId = documentId
+            });
+        }
+
+        [HttpPost("rag/ask")]
+        public async Task<IActionResult> AskRagQuestion([FromBody] RagChatRequest request,
+            CancellationToken cancellationToken)
+        {
+            if(string.IsNullOrWhiteSpace(request.Question))
+            {
+                return BadRequest("Question can not be empty");
+            }
+            var response = await _ragChatService.AskQuestionAsync(request, cancellationToken);
+            return Ok(response);
         }
     }
 }
