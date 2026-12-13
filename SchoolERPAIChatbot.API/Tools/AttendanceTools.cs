@@ -1,30 +1,32 @@
 ﻿
+using SchoolERPAIChatbot.API.Services;
+using SchoolERPAIChatbot.API.Services.Interfaces;
+using System.Text.Json;
+
 namespace SchoolERPAIChatbot.API.Tools
 {
     public class AttendanceTools
     {
-        public Task<string> GetStudentAttendanceAsync(int studentId, CancellationToken cancellationToken)
+        private readonly IAttendanceService _attendanceService;
+        public AttendanceTools(IAttendanceService attendanceService)
         {
-            // Temporary demo data.
-            // Later, we will retrieve this from SQL Server.
+            _attendanceService = attendanceService;
+        }
+        public async Task<string> GetStudentAttendanceAsync(int studentId, int year, int month,
+            CancellationToken cancellationToken)
+        {
+            var attendance = await _attendanceService.GetMonthlyAttendanceAsync(studentId,
+                year, month, cancellationToken); 
 
-            if (studentId <= 0)
+            if(attendance == null)
             {
-                throw new ArgumentException("Invalid student ID.");
+                return JsonSerializer.Serialize(new 
+                { 
+                    StudentId = studentId,
+                    Message = "No attendance records found for the specified month."
+                });
             }
-
-            var attendance = new
-            {
-                StudentId = studentId,
-                TotalWorkingDays = 20,
-                DaysPresent = 18,
-                DaysAbsent = 2,
-                AttendancePercentage = 90.0
-            };
-
-            string result = System.Text.Json.JsonSerializer.Serialize(attendance);
-
-            return Task.FromResult(result);
+            return JsonSerializer.Serialize(attendance);
         }
     }
 }
