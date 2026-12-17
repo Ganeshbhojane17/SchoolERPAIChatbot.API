@@ -107,6 +107,8 @@ builder.Services.AddScoped<IConversationRepository, ConversationRepository>();
 
 builder.Services.AddScoped<IConversationService, ConversationService>();
 
+builder.Services.AddScoped<IDocumentRepository, DocumentRepository>();
+
 builder.Services.AddCors(options =>
 {
     options.AddPolicy("AngularClient", policy =>
