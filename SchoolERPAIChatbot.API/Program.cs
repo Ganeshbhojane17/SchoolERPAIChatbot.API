@@ -100,6 +100,13 @@ builder.Services.AddScoped<IAgentTool, FeeAgentTool>();
 
 builder.Services.AddScoped<AgentToolRegistry>();
 
+builder.Services.AddScoped<IAgentTool, KnowledgeBaseAgentTool>();
+
+// Conversation management
+builder.Services.AddScoped<IConversationRepository, ConversationRepository>();
+
+builder.Services.AddScoped<IConversationService, ConversationService>();
+
 builder.Services.AddCors(options =>
 {
     options.AddPolicy("AngularClient", policy =>

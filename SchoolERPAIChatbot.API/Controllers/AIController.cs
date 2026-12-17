@@ -2,10 +2,12 @@
 using Microsoft.AspNetCore.Mvc;
 using SchoolERPAIChatbot.API.Agents;
 using SchoolERPAIChatbot.API.Models.Agents;
+using SchoolERPAIChatbot.API.Models.Conversation;
 using SchoolERPAIChatbot.API.Models.Rag;
 using SchoolERPAIChatbot.API.Models.Requests;
 using SchoolERPAIChatbot.API.Models.Responses;
 using SchoolERPAIChatbot.API.Models.Vectors;
+using SchoolERPAIChatbot.API.Services;
 using SchoolERPAIChatbot.API.Services.Documents;
 using SchoolERPAIChatbot.API.Services.Interfaces;
 
@@ -24,12 +26,13 @@ namespace SchoolERPAIChatbot.API.Controllers
         private readonly IPostgreSqlVectorStoreService _postgreSqlVectorStoreService;
         private readonly IRagChatService _ragChatService;
         private readonly SchoolErpAgent _schoolErpAgent;
+        private readonly IConversationService _conversationService;
 
         public AIController(IAIService aiService, ILogger<AIController> logger, 
             IEmbeddingService embeddingService, IVectorStoreService vectorStoreService, 
             IDocumentProcessingService documentProcessingService, ITextChunkingService textChunkingService, 
             IPostgreSqlVectorStoreService postgreSqlVectorStoreService, IRagChatService ragChatService,
-            SchoolErpAgent schoolErpAgent)
+            SchoolErpAgent schoolErpAgent, IConversationService conversationService)
         {
             _aiService = aiService;
             _logger = logger;
@@ -40,6 +43,7 @@ namespace SchoolERPAIChatbot.API.Controllers
             _postgreSqlVectorStoreService = postgreSqlVectorStoreService;
             _ragChatService = ragChatService;
             _schoolErpAgent = schoolErpAgent;
+            _conversationService = conversationService;
         }
 
         [HttpPost("chat")]
@@ -561,7 +565,8 @@ namespace SchoolERPAIChatbot.API.Controllers
                 return BadRequest("Question cannot be empty.");
             }
 
-            string answer = await _schoolErpAgent.AskAsync(request.Question, cancellationToken);
+            string answer = await _schoolErpAgent.AskAsync(request.Question,
+                Array.Empty<ChatHistoryMessage>(), cancellationToken);
 
             return Ok(new
             {
@@ -570,5 +575,240 @@ namespace SchoolERPAIChatbot.API.Controllers
             });
         }
 
+        [HttpPost("conversations")]
+        public async Task<IActionResult> CreateConversation([FromBody] CreateConversationRequest request,
+            CancellationToken cancellationToken)
+        {
+            if (string.IsNullOrWhiteSpace(request.Message))
+            {
+                return BadRequest("Message cannot be empty.");
+            }
+
+            // 1. Create conversation
+            Guid conversationId = await _conversationService.CreateConversationAsync(
+                    request.Message, cancellationToken);
+
+            // 2. Save user message
+            await _conversationService.SaveMessageAsync(conversationId,
+                "User", request.Message, cancellationToken);
+
+            // 3. First message has no previous history
+            var history = Array.Empty<ChatHistoryMessage>();
+
+            // 4. Get AI response
+            string answer = await _schoolErpAgent.AskAsync(request.Message, history,
+                cancellationToken);
+
+            // 5. Save AI response
+            await _conversationService.SaveMessageAsync(
+                conversationId, "Assistant", answer, cancellationToken);
+
+            // 6. Return response
+            return Ok(new ConversationChatResponse
+            {
+                ConversationId = conversationId,
+                Question = request.Message,
+                Answer = answer
+            });
+        }
+
+        [HttpPost("conversations/{conversationId:guid}/messages")]
+        public async Task<IActionResult> SendConversationMessage(
+           Guid conversationId, [FromBody] SendConversationMessageRequest request,
+           CancellationToken cancellationToken)
+        {
+            if (string.IsNullOrWhiteSpace(request.Message))
+            {
+                return BadRequest("Message cannot be empty.");
+            }
+
+            // 1. Verify conversation exists
+            var conversation = await _conversationService.GetConversationAsync(
+                    conversationId, cancellationToken);
+
+            if (conversation is null)
+            {
+                return NotFound("Conversation not found.");
+            }
+
+            // 2. Load previous messages BEFORE saving current message
+            var previousMessages = await _conversationService.GetMessagesAsync(
+                    conversationId, cancellationToken);
+
+            // 3. Convert database messages to agent history
+            var history = previousMessages.Select(message => new ChatHistoryMessage
+                {
+                    Role = message.Role,
+                    Content = message.Content
+                })
+                .ToList();
+
+            // 4. Save current user message
+            await _conversationService.SaveMessageAsync(
+                conversationId, "User", request.Message, cancellationToken);
+
+            // 5. Call agent with previous history
+            string answer = await _schoolErpAgent.AskAsync(
+                request.Message, history,cancellationToken);
+
+            // 6. Save assistant response
+            await _conversationService.SaveMessageAsync(
+                conversationId, "Assistant", answer, cancellationToken);
+
+            // 7. Return response
+            return Ok(new ConversationChatResponse
+            {
+                ConversationId = conversationId,
+                Question = request.Message,
+                Answer = answer
+            });
+        }
+
+        [HttpGet("conversations")]
+        public async Task<IActionResult> GetConversations(CancellationToken cancellationToken)
+        {
+            var conversations = await _conversationService.GetRecentConversationsAsync(
+                    null, cancellationToken);
+
+            var result = conversations.Select(conversation =>
+                new ConversationListItem
+                {
+                    ConversationId = conversation.ConversationId,
+                    Title = conversation.Title,
+                    UpdatedAt = conversation.UpdatedAt
+                });
+
+            return Ok(result);
+        }
+
+        [HttpGet("conversations/{conversationId:guid}/messages")]
+        public async Task<IActionResult> GetConversationMessages(
+               Guid conversationId, CancellationToken cancellationToken)
+        {
+            var conversation = await _conversationService.GetConversationAsync(
+                    conversationId, cancellationToken);
+
+            if (conversation is null)
+            {
+                return NotFound("Conversation not found.");
+            }
+
+            var messages = await _conversationService.GetMessagesAsync(
+                    conversationId, cancellationToken);
+
+            return Ok(messages);
+        }
+
+        [HttpPost("conversations/test")]
+        public async Task<IActionResult> TestConversation([FromServices] IConversationService conversationService,
+                CancellationToken cancellationToken)
+        {
+            var conversationId = await conversationService.CreateConversationAsync(
+                    "Show attendance for student 101", cancellationToken);
+
+            await conversationService.SaveMessageAsync(
+                conversationId,
+                "User",
+                "Show attendance for student 101",
+                cancellationToken);
+
+            await conversationService.SaveMessageAsync(
+                conversationId,
+                "Assistant",
+                "Which month would you like?",
+                cancellationToken);
+
+            var messages =
+                await conversationService.GetMessagesAsync(
+                    conversationId,
+                    cancellationToken);
+
+            return Ok(new
+            {
+                ConversationId = conversationId,
+                Messages = messages
+            });
+        }
+
+
+        [HttpPut("conversations/{conversationId:guid}/messages/{messageId:long}")]
+        public async Task<IActionResult> EditConversationMessage(
+            Guid conversationId, long messageId, [FromBody] EditConversationMessageRequest request,
+            CancellationToken cancellationToken)
+        {
+            if (string.IsNullOrWhiteSpace(request.Message))
+            {
+                return BadRequest("Message cannot be empty.");
+            }
+
+            // 1. Verify conversation exists.
+            var conversation = await _conversationService.GetConversationAsync(
+                    conversationId, cancellationToken);
+
+            if (conversation is null)
+            {
+                return NotFound("Conversation not found.");
+            }
+
+            // 2. Load existing messages.
+            var messages = await _conversationService.GetMessagesAsync(
+                    conversationId, cancellationToken);
+
+            // 3. Find the message being edited.
+            var targetIndex = messages.ToList().FindIndex(
+                message => message.MessageId == messageId);
+
+            if (targetIndex < 0 ||
+                messages[targetIndex].Role != "User")
+            {
+                return BadRequest(
+                    "The selected user message cannot be edited.");
+            }
+
+            // 4. Build history containing only messages before
+            //    the selected message.
+            var history = messages
+                .Take(targetIndex)
+                .Select(message => new ChatHistoryMessage
+                {
+                    Role = message.Role,
+                    Content = message.Content
+                })
+                .ToList();
+
+            // 5. Generate a new AI response BEFORE modifying the database.
+            string answer = await _schoolErpAgent.AskAsync(
+                request.Message, history, cancellationToken);
+
+            // 6. Replace the selected message and all subsequent messages.
+            await _conversationService.ReplaceMessagesFromAsync(
+                conversationId, messageId, request.Message, answer, cancellationToken);
+
+            // 7. Return updated response.
+            return Ok(new ConversationChatResponse
+            {
+                ConversationId = conversationId,
+                Question = request.Message,
+                Answer = answer
+            });
+        }
+
+        [HttpDelete("conversations/{conversationId:guid}")]
+        public async Task<IActionResult> DeleteConversation(Guid conversationId,
+            CancellationToken cancellationToken)
+        {
+            var conversation = await _conversationService.GetConversationAsync(
+                    conversationId, cancellationToken);
+
+            if (conversation is null)
+            {
+                return NotFound("Conversation not found.");
+            }
+
+            await _conversationService.DeleteConversationAsync(
+                conversationId, cancellationToken);
+
+            return NoContent();
+        }
     }
 }
